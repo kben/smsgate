@@ -8,6 +8,7 @@ hyperlink==21.0.0
 idna==3.11
 Incremental==24.11.0
 packaging==26.0
+psycopg2-binary==2.9.13
 pyasn1==0.6.3
 pyasn1_modules==0.4.2
 pycparser==3.0
