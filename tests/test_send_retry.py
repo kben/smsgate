@@ -335,3 +335,71 @@ class TestFailover(unittest.TestCase):
         m._after_timeout(s)
         self.assertTrue(m.sms_sender_queue.empty())
         self.assertEqual(gesund.received, [s])
+
+
+class TestTimeoutWithStatusReport(unittest.TestCase):
+    """02.12.2026: modem 01 timed out on every send, yet each attempt produced a status report — the SMS went out
+    and arrived up to four times."""
+
+    class Owner:
+        pass
+
+    def report(self, number, sent_offset=0, status=0, reference=66):
+        jetzt = datetime.datetime.now(datetime.timezone.utc)
+        return modem.StatusReport(self.Owner(), 1, reference, number, jetzt + datetime.timedelta(seconds=sent_offset),
+                                  jetzt + datetime.timedelta(seconds=sent_offset + 5), status)
+
+    def test_indices_from_timeout_data(self):
+        from gsmmodem.exceptions import TimeoutException
+        self.assertEqual(modem.status_report_indices(TimeoutException(['+CDSI: "SR",66'])), [66])
+        self.assertEqual(modem.status_report_indices(TimeoutException(None)), [])
+
+    def test_same_number(self):
+        self.assertTrue(modem.same_number("+491772445404", "01772445404"))
+        self.assertFalse(modem.same_number("+491772445404", "+491772445405"))
+
+    def test_report_of_the_attempt_marks_the_sms_sent(self):
+        m = bare_modem()
+        gemeldet = []
+        m.status_callback = lambda sms_id, status, *rest: gemeldet.append(status)
+        s = new_sms()
+        bericht = self.report(s.get_recipient(), sent_offset=5)
+
+        class Gsm:
+            def readStoredSms(self, index, memory=None):
+                return bericht
+
+        m.modem = Gsm()
+        m.pending_report_check = (s, time.time(), [66])
+        m._check_pending_report()
+        self.assertEqual(gemeldet, ["angenommen", "zugestellt"])
+        self.assertTrue(m.sms_sender_queue.empty(), "not sent again")
+        self.assertIn(s.get_id(), m.sms_disk_queue.deleted)
+
+    def test_report_of_another_recipient_sends_again(self):
+        m = bare_modem()
+        s = new_sms()
+        fremd = self.report("+4915100000000", sent_offset=5)
+
+        class Gsm:
+            def readStoredSms(self, index, memory=None):
+                return fremd
+
+        m.modem = Gsm()
+        m.pending_report_check = (s, time.time(), [66])
+        m._check_pending_report()
+        self.assertIs(m.sms_sender_queue.get_nowait(), s)
+
+    def test_old_report_of_the_same_recipient_sends_again(self):
+        m = bare_modem()
+        s = new_sms()
+        alt = self.report(s.get_recipient(), sent_offset=-3600)
+
+        class Gsm:
+            def readStoredSms(self, index, memory=None):
+                return alt
+
+        m.modem = Gsm()
+        m.pending_report_check = (s, time.time(), [66])
+        m._check_pending_report()
+        self.assertIs(m.sms_sender_queue.get_nowait(), s)

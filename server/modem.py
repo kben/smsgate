@@ -60,7 +60,7 @@ from gsmmodem.exceptions import (
     CmsError,
     CommandError,
 )
-from gsmmodem.modem import GsmModem, SerialComms, SentSms, ReceivedSms, Sms
+from gsmmodem.modem import GsmModem, SerialComms, SentSms, ReceivedSms, Sms, StatusReport
 from gsmmodem.pdu import decodeSmsPdu, Concatenation
 import gsmmodem.modem
 import gsmmodem.pdu
@@ -315,6 +315,42 @@ PERMANENT_CMS_ERRORS = {1, 96, 304, 305}
 # while modem 00 was fine). The recipient then gets it from the other modem's number.
 FAILOVER_AFTER_ATTEMPTS = 3
 
+# A status report notification in the data of a send timeout: the network accepted (and often delivered) the SMS, only
+# the modem's +CMGS answer never came (02.12.2026, modem 01: every attempt delivered, the SMS arrived up to 4 times).
+CDSI_SR_REGEX = re.compile(r'\+CDSI:\s*"SR",\s*(\d+)')
+
+# A status report belongs to the timed-out attempt when the SMS centre received the SMS at most this long before
+# the attempt started (clock differences between modem network time and the gateway)
+SR_ZEIT_TOLERANZ_SECONDS = 120
+
+
+def status_report_indices(error: Exception) -> List[int]:
+    """Storage indices of status reports (+CDSI: "SR",n) in the data of a timeout."""
+    data = getattr(error, "data", None) or []
+    if isinstance(data, str):
+        data = [data]
+    return [int(m.group(1)) for line in data if isinstance(line, str) for m in [CDSI_SR_REGEX.search(line)] if m]
+
+
+def same_number(a: Optional[str], b: Optional[str]) -> bool:
+    """Phone numbers equal on their last 9 digits (+49171…, 0049171…, 0171… are the same)."""
+    da = re.sub(r"\D", "", a or "")
+    db = re.sub(r"\D", "", b or "")
+    return len(da) >= 6 and len(db) >= 6 and da[-9:] == db[-9:]
+
+
+def report_matches(report, recipient: str, started: float) -> bool:
+    """A status report is the one of an attempt: same recipient, SMS centre received it after the attempt started."""
+    if not isinstance(report, StatusReport) or not same_number(getattr(report, "number", None), recipient):
+        return False
+    sent = getattr(report, "timeSent", None)
+    if sent is None:
+        return False
+    try:
+        return sent.timestamp() >= started - SR_ZEIT_TOLERANZ_SECONDS
+    except Exception:
+        return False
+
 # First retry delay and upper bound (exponential backoff), in seconds.
 RETRY_DELAY_START = 5
 RETRY_DELAY_MAX = 60
@@ -456,6 +492,8 @@ class Modem(threading.Thread):
         self.retry_sms = []
         # pool hook to hand an SMS to another modem: callback(sms, from_identifier) -> True when another modem took it
         self.failover_callback = None
+        # (sms, attempt start, status report indices) after a send timeout — checked after reinitialization
+        self.pending_report_check = None
         # network reference of an accepted SMS -> (sms_id, recipient, accepted at), to log delivery reports
         self.sent_by_reference = {}
         # delivery status for aidlink (zustellstatus.py): callback(sms_id, status, am, teile, teile_zugestellt, text)
@@ -1434,6 +1472,7 @@ class Modem(threading.Thread):
             or given up (permanent error, too old). Timeouts and lost modems propagate to run().
         """
         started = time.time()
+        _sms.send_started = started
         parts = part_count(_sms.get_recipient(), _sms.get_text())
         try:
             # sendSms returns a SentSms object
@@ -1487,6 +1526,46 @@ class Modem(threading.Thread):
 
         return False
 
+    def _check_pending_report(self) -> None:
+        """
+        After a send timeout with status reports in its data: read them from the modem. When one belongs to the
+        attempt (same recipient, received by the SMS centre after the attempt started), the SMS went out — it is
+        reported as accepted (and delivered) instead of being sent again or handed to another modem.
+        """
+        pending = getattr(self, "pending_report_check", None)
+        self.pending_report_check = None
+        if not pending:
+            return
+        _sms, started, indices = pending
+        parts = part_count(_sms.get_recipient(), _sms.get_text())
+        report = None
+        if parts == 1:  # the parts of a long SMS cannot be matched to one attempt this way
+            for index in indices:
+                try:
+                    candidate = self.modem.readStoredSms(index, memory="SR")
+                except Exception as e:
+                    self.l.warning(f"[{_sms.get_id()}] Status report {index} not readable: {e}")
+                    continue
+                if report_matches(candidate, _sms.get_recipient(), started):
+                    report = candidate
+                    break
+        if report is None:
+            self._after_timeout(_sms)
+            return
+        self.l.warning(
+            f"[{_sms.get_id()}] SMS to {_sms.get_recipient()} went out despite the timeout: status report "
+            f"(reference {report.reference}) found — not sent again."
+        )
+        self._remember_reference(report.reference, _sms, 1)
+        if not self._ist_selbsttest(_sms):
+            self.zustellung[_sms.get_id()] = {"teile": 1, "zugestellt": set()}
+            self._melde_status(_sms.get_id(), "angenommen", teile=1, teile_zugestellt=0)
+            self._zustellung_auswerten(_sms.get_id(), 1, getattr(report, "deliveryStatus", None),
+                                       getattr(report, "timeFinalized", None))
+        self._zustellstand_speichern()
+        if self.sms_disk_queue:
+            self.sms_disk_queue.delete_outgoing_sms(_sms.get_id())
+
     def _after_timeout(self, _sms: sms.SMS) -> None:
         """
         The SMS in hand when the modem timed out or was lost: a failed attempt like a CMS error (02.12.2026: modem 01
@@ -1502,6 +1581,7 @@ class Modem(threading.Thread):
         """Give an SMS to another healthy modem of the pool (failover). @return: True when another modem took it."""
         if not self.failover_callback:
             return False
+        attempts = getattr(_sms, "failed_attempts", 0)  # the pool resets the count when another modem takes it
         try:
             taken = bool(self.failover_callback(_sms, self.identifier))
         except Exception as e:
@@ -1510,7 +1590,7 @@ class Modem(threading.Thread):
         if taken:
             self.l.warning(
                 f"[{_sms.get_id()}] SMS to {_sms.get_recipient()} handed to another modem after "
-                f"{getattr(_sms, 'failed_attempts', 0)} failed attempts on modem {self.identifier}."
+                f"{attempts} failed attempts on modem {self.identifier}."
             )
         return taken
 
@@ -1845,6 +1925,7 @@ class Modem(threading.Thread):
                 if self.modem is None:
                     self._repeat_initialization()
                     self.print_info()
+                    self._check_pending_report()
 
                 self.l.debug("Wake up.")
                 wait = self._requeue_due_retries()
@@ -1875,7 +1956,12 @@ class Modem(threading.Thread):
                 self.close()
 
                 if _sms is not None:
-                    self._after_timeout(_sms)
+                    indices = status_report_indices(e)
+                    if indices and getattr(_sms, "send_started", None):
+                        # check after reinitialization whether the network got it before sending it again
+                        self.pending_report_check = (_sms, _sms.send_started, indices)
+                    else:
+                        self._after_timeout(_sms)
                 self._do_health_check(do_now=True)
 
             except Exception as e:
