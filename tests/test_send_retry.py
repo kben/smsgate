@@ -320,3 +320,18 @@ class TestFailover(unittest.TestCase):
         self.assertEqual(gesund.received, [s1, s2])
         self.assertTrue(m.sms_sender_queue.empty())
         self.assertEqual(m.retry_sms, [])
+
+    def test_timeouts_count_as_failed_attempts(self):
+        """02.12.2026: every send on modem 01 ended in a timeout and the SMS went back to its own queue forever."""
+        gesund = FakePoolModem()
+        pool = pool_with(**{"00": gesund})
+        m = bare_modem()
+        m.identifier = "01"
+        m.failover_callback = pool.hand_to_other_modem
+        s = new_sms()
+        for _ in range(modem.FAILOVER_AFTER_ATTEMPTS - 1):
+            m._after_timeout(s)
+            self.assertIs(m.sms_sender_queue.get_nowait(), s, "sent again by the same modem first")
+        m._after_timeout(s)
+        self.assertTrue(m.sms_sender_queue.empty())
+        self.assertEqual(gesund.received, [s])

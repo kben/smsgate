@@ -1487,6 +1487,17 @@ class Modem(threading.Thread):
 
         return False
 
+    def _after_timeout(self, _sms: sms.SMS) -> None:
+        """
+        The SMS in hand when the modem timed out or was lost: a failed attempt like a CMS error (02.12.2026: modem 01
+        timed out on every SMS after 35 s, reinitialized, and the SMS went back to its own queue forever). After
+        FAILOVER_AFTER_ATTEMPTS it goes to another modem, otherwise it is sent again by this one.
+        """
+        _sms.failed_attempts = getattr(_sms, "failed_attempts", 0) + 1
+        if _sms.failed_attempts >= FAILOVER_AFTER_ATTEMPTS and self._hand_over(_sms):
+            return
+        self.sms_sender_queue.put(_sms)
+
     def _hand_over(self, _sms: sms.SMS) -> bool:
         """Give an SMS to another healthy modem of the pool (failover). @return: True when another modem took it."""
         if not self.failover_callback:
@@ -1864,7 +1875,7 @@ class Modem(threading.Thread):
                 self.close()
 
                 if _sms is not None:
-                    self.sms_sender_queue.put(_sms)
+                    self._after_timeout(_sms)
                 self._do_health_check(do_now=True)
 
             except Exception as e:
@@ -1876,7 +1887,7 @@ class Modem(threading.Thread):
                 self.close()
 
                 if _sms is not None:
-                    self.sms_sender_queue.put(_sms)
+                    self._after_timeout(_sms)
                 self._do_health_check(do_now=True)
 
 
