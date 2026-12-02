@@ -310,6 +310,11 @@ MAX_SEND_AGE_SECONDS = 6 * 3600
 # parameters) — such an SMS is given up at once.
 PERMANENT_CMS_ERRORS = {1, 96, 304, 305}
 
+# After this many failed attempts on one modem (e.g. CMS 500 with a weak signal) the SMS is handed to another healthy
+# modem of the pool instead of being retried here for hours (02.12.2026: modem 01 had no network, SMS waited 3.6 h
+# while modem 00 was fine). The recipient then gets it from the other modem's number.
+FAILOVER_AFTER_ATTEMPTS = 3
+
 # First retry delay and upper bound (exponential backoff), in seconds.
 RETRY_DELAY_START = 5
 RETRY_DELAY_MAX = 60
@@ -449,6 +454,8 @@ class Modem(threading.Thread):
         # SMS waiting for their next attempt after a failure: list of (due timestamp, SMS) — the sending thread
         # does not sleep for retries any more, other SMS keep going out
         self.retry_sms = []
+        # pool hook to hand an SMS to another modem: callback(sms, from_identifier) -> True when another modem took it
+        self.failover_callback = None
         # network reference of an accepted SMS -> (sms_id, recipient, accepted at), to log delivery reports
         self.sent_by_reference = {}
         # delivery status for aidlink (zustellstatus.py): callback(sms_id, status, am, teile, teile_zugestellt, text)
@@ -1472,10 +1479,56 @@ class Modem(threading.Thread):
                 if not self._ist_selbsttest(_sms):
                     self._melde_status(_sms.get_id(), "fehlgeschlagen", text=f"Gateway hat aufgegeben: {e}")
             else:
+                _sms.failed_attempts = getattr(_sms, "failed_attempts", 0) + 1
+                if _sms.failed_attempts >= FAILOVER_AFTER_ATTEMPTS and self._hand_over(_sms):
+                    return False
                 _sms.retry_delay = delay
                 self._schedule_retry(_sms, delay)
 
         return False
+
+    def _hand_over(self, _sms: sms.SMS) -> bool:
+        """Give an SMS to another healthy modem of the pool (failover). @return: True when another modem took it."""
+        if not self.failover_callback:
+            return False
+        try:
+            taken = bool(self.failover_callback(_sms, self.identifier))
+        except Exception as e:
+            self.l.error(f"[{_sms.get_id()}] Handing the SMS to another modem failed: {e}")
+            return False
+        if taken:
+            self.l.warning(
+                f"[{_sms.get_id()}] SMS to {_sms.get_recipient()} handed to another modem after "
+                f"{getattr(_sms, 'failed_attempts', 0)} failed attempts on modem {self.identifier}."
+            )
+        return taken
+
+    def hand_over_waiting(self) -> int:
+        """
+        Hand all SMS waiting at this modem (queue and scheduled retries) to other healthy modems — called by the pool
+        while this modem is not OK, e.g. during a long reinitialization without network. SMS no other modem takes stay.
+        @return: number of SMS handed over
+        """
+        waiting = []
+        while True:
+            try:
+                waiting.append(self.sms_sender_queue.get_nowait())
+            except queue.Empty:
+                break
+        with self._retry_lock():
+            waiting += [entry[1] for entry in self.retry_sms]
+            self.retry_sms = []
+        handed = 0
+        for _sms in waiting:
+            if self._hand_over(_sms):
+                handed += 1
+            else:
+                self.sms_sender_queue.put(_sms)
+        return handed
+
+    def _retry_lock(self) -> threading.Lock:
+        """Lock around retry_sms (the pool thread may take the retries of a modem that is not OK)."""
+        return self.__dict__.setdefault("retry_lock", threading.Lock())
 
     def _melde_status(self, sms_id: str, status: str, am=None, teile=None, teile_zugestellt=None, text=None) -> None:
         """Report a delivery status to aidlink (never raises; the self-test SMS are not reported)."""
@@ -1493,7 +1546,8 @@ class Modem(threading.Thread):
     def _schedule_retry(self, _sms: sms.SMS, delay: float) -> None:
         """Schedule another attempt for an SMS after `delay` seconds without blocking the sending thread."""
         self.l.info(f"[{_sms.get_id()}] Retrying SMS to {_sms.get_recipient()} in {delay:.0f} seconds.")
-        self.retry_sms.append((time.time() + delay, _sms))
+        with self._retry_lock():
+            self.retry_sms.append((time.time() + delay, _sms))
 
     def _requeue_due_retries(self) -> float:
         """
@@ -1501,13 +1555,15 @@ class Modem(threading.Thread):
         @return: Seconds until the next pending retry (at most 60), used as wait timeout of the sending loop.
         """
         now = time.time()
-        due = [entry for entry in self.retry_sms if entry[0] <= now]
-        self.retry_sms = [entry for entry in self.retry_sms if entry[0] > now]
+        with self._retry_lock():
+            due = [entry for entry in self.retry_sms if entry[0] <= now]
+            self.retry_sms = [entry for entry in self.retry_sms if entry[0] > now]
+            pending = [entry[0] for entry in self.retry_sms]
         for _, _sms in due:
             self.sms_sender_queue.put(_sms)
-        if not self.retry_sms:
+        if not pending:
             return 60
-        return max(0.5, min(60, min(entry[0] for entry in self.retry_sms) - now))
+        return max(0.5, min(60, min(pending) - now))
 
     def _remember_reference(self, reference: int, _sms: sms.SMS, parts: int = 1) -> None:
         """

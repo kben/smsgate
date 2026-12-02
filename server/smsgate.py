@@ -438,6 +438,8 @@ class SmsGate:
                 # trigger health check
                 self.l.info("Check for health check ...")
                 self.pool.do_health_check()
+                # SMS stuck at a modem without network go to a healthy one (failover, 02.12.2026)
+                self.pool.hand_over_from_unhealthy_modems()
 
                 if self.pool.has_unroutable_sms():
                     self.pool.process_outgoing_sms()

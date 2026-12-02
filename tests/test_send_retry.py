@@ -228,3 +228,95 @@ class TestUnroutable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakePoolModem:
+    """A pool member: health state and the SMS handed to it."""
+
+    def __init__(self, state="OK"):
+        self.state = state
+        self.received = []
+
+    def get_health_state(self):
+        return self.state, None
+
+    def send_sms(self, _sms):
+        self.received.append(_sms)
+
+
+def pool_with(**modems):
+    p = modempool.ModemPool.__new__(modempool.ModemPool)
+    p.modems = dict(modems)
+    p.sent_sms = {}
+    p.l = logging.getLogger("test-pool")
+
+    class Router:
+        def get(self, recipient):
+            return None
+
+    p.router = Router()
+    return p
+
+
+class TestFailover(unittest.TestCase):
+    """02.12.2026: modem 01 had a weak signal (CMS 500 on every SMS) while modem 00 was fine."""
+
+    def test_after_three_failures_the_sms_moves_to_a_healthy_modem(self):
+        gesund = FakePoolModem()
+        pool = pool_with(**{"00": gesund})
+        m = bare_modem(FakeGsm(errors=[CmsError("AT+CMGS", 500)] * 3))
+        m.identifier = "01"
+        pool.modems["01"] = FakePoolModem()
+        m.failover_callback = pool.hand_to_other_modem
+        s = new_sms()
+        for _ in range(modem.FAILOVER_AFTER_ATTEMPTS - 1):
+            self.assertFalse(m._do_send_sms(s))
+            self.assertEqual(gesund.received, [], "the first failures are retried on the same modem")
+        m.retry_sms = []
+        self.assertFalse(m._do_send_sms(s))
+        self.assertEqual(gesund.received, [s])
+        self.assertEqual(m.retry_sms, [], "a handed-over SMS is not retried on the old modem")
+        self.assertEqual(pool.sent_sms[s.get_id()], "00")
+        self.assertEqual(s.failed_attempts, 0)
+        self.assertIsNone(s.retry_delay)
+
+    def test_without_a_healthy_modem_the_sms_stays(self):
+        pool = pool_with(**{"00": FakePoolModem(state="CRITICAL")})
+        m = bare_modem(FakeGsm(errors=[CmsError("AT+CMGS", 500)] * 3))
+        m.identifier = "01"
+        m.failover_callback = pool.hand_to_other_modem
+        s = new_sms()
+        s.failed_attempts = modem.FAILOVER_AFTER_ATTEMPTS - 1
+        self.assertFalse(m._do_send_sms(s))
+        self.assertEqual(len(m.retry_sms), 1)
+
+    def test_a_modem_already_tried_is_not_chosen_again(self):
+        a = FakePoolModem()
+        pool = pool_with(**{"00": a, "01": FakePoolModem()})
+        s = new_sms()
+        self.assertTrue(pool.hand_to_other_modem(s, "01"))
+        self.assertFalse(pool.hand_to_other_modem(s, "00"), "both modems tried — stays at the last one")
+        self.assertEqual(a.received, [s])
+
+    def test_unhealthy_modem_hands_over_queue_and_retries(self):
+        gesund = FakePoolModem()
+        m = bare_modem()
+        m.identifier = "01"
+        pool = pool_with(**{"00": gesund})
+        m.failover_callback = pool.hand_to_other_modem
+        s1, s2 = new_sms(), new_sms()
+        m.sms_sender_queue.put(s1)
+        m.retry_sms = [(time.time() + 30, s2)]
+
+        class Krank:
+            def get_health_state(self):
+                return "CRITICAL", None
+
+            def hand_over_waiting(self):
+                return m.hand_over_waiting()
+
+        pool.modems["01"] = Krank()
+        pool.hand_over_from_unhealthy_modems()
+        self.assertEqual(gesund.received, [s1, s2])
+        self.assertTrue(m.sms_sender_queue.empty())
+        self.assertEqual(m.retry_sms, [])

@@ -93,6 +93,8 @@ class ModemPool:
         self.modems[identifier] = modem
         if modem and self.status_callback:
             modem.status_callback = self.status_callback
+        if modem:
+            modem.failover_callback = self.hand_to_other_modem
 
         if modem:
             self.router.add(identifier, modem.get_prefixes(), modem.get_costs(), modem)
@@ -230,6 +232,8 @@ class ModemPool:
         to the modem for delivery. Handing over the SMS does not take that much time, therefore, it seems not necessary
         to do this in an own thread.
         """
+        self.hand_over_from_unhealthy_modems()
+
         # SMS that found no modem last time get another chance (a modem may be OK again)
         if self.sms_unroutable:
             self.l.info(f"Retry routing {len(self.sms_unroutable)} SMS that found no modem before.")
@@ -293,6 +297,40 @@ class ModemPool:
 
         # check if there are internal structures to clean up
         self._cleanup()
+
+    def hand_to_other_modem(self, sms, from_identifier: str) -> bool:
+        """
+        Failover: give an SMS that keeps failing on one modem (or waits at a modem that is not OK) to another modem
+        whose health state is OK and that has not tried it yet. The router's choice is preferred among those.
+        @return: True when another modem took the SMS; False keeps it at the old modem.
+        """
+        tried = set(getattr(sms, "tried_modems", set()))
+        tried.add(from_identifier)
+        sms.tried_modems = tried
+        candidates = [
+            identifier for identifier, m in self.modems.items()
+            if m and identifier not in tried and m.get_health_state()[0] == "OK"
+        ]
+        if not candidates:
+            return False
+        preferred = self.router.get(sms.get_recipient())
+        target = preferred if preferred in candidates else candidates[0]
+        sms.failed_attempts = 0
+        sms.retry_delay = None
+        self.l.warning(f"Failover: SMS {sms.get_id()} to {sms.get_recipient()} moves from modem {from_identifier} "
+                       f"to modem {target}.")
+        self.modems[target].send_sms(sms)
+        self.sent_sms[sms.get_id()] = target
+        return True
+
+    def hand_over_from_unhealthy_modems(self) -> None:
+        """SMS waiting at a modem that is not OK (no network, reinitializing) go to a healthy modem."""
+        for identifier, m in self.modems.items():
+            if not m or m.get_health_state()[0] == "OK":
+                continue
+            handed = m.hand_over_waiting()
+            if handed:
+                self.l.warning(f"Modem {identifier} is not OK: {handed} waiting SMS handed to other modems.")
 
     def set_status_callback(self, callback) -> None:
         """Delivery status for aidlink: callback(sms_id, status, am, teile, teile_zugestellt, text)."""
