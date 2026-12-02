@@ -403,3 +403,49 @@ class TestTimeoutWithStatusReport(unittest.TestCase):
         m.pending_report_check = (s, time.time(), [66])
         m._check_pending_report()
         self.assertIs(m.sms_sender_queue.get_nowait(), s)
+
+
+class TestUnreliableModem(unittest.TestCase):
+    """02.12.2026: modem 01 timed out on nearly every SMS but reported OK after each reinitialization."""
+
+    def test_two_timeouts_make_a_modem_unreliable_for_30_minutes(self):
+        m = bare_modem()
+        self.assertFalse(m.is_unreliable())
+        m._note_send_timeout()
+        self.assertFalse(m.is_unreliable())
+        m._note_send_timeout()
+        self.assertTrue(m.is_unreliable())
+        m.send_timeouts = [time.time() - modem.UNZUVERLAESSIG_SECONDS - 1] * 2
+        self.assertFalse(m.is_unreliable(), "old timeouts no longer count")
+
+    def test_pool_prefers_a_reliable_modem(self):
+        class Wackelig(FakePoolModem):
+            def is_unreliable(self):
+                return True
+
+        gut, wackelig = FakePoolModem(), Wackelig()
+        pool = pool_with(**{"00": gut, "01": wackelig})
+        self.assertEqual(pool._reliable_alternative("01", "+491774812002"), "00")
+        self.assertTrue(pool._is_unreliable("01"))
+        self.assertIsNone(pool_with(**{"01": wackelig})._reliable_alternative("01", "+49"), "no other modem: stays")
+
+
+class TestMultipartTimeout(unittest.TestCase):
+
+    def test_matching_report_of_a_long_sms_is_not_sent_again(self):
+        m = bare_modem()
+        gemeldet = []
+        m.status_callback = lambda sms_id, status, *rest: gemeldet.append(status)
+        s = sms.SMS(sms_id=None, recipient="+491639215065", text="x" * 400,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc), sender="")
+        bericht = TestTimeoutWithStatusReport().report("+491639215065", sent_offset=5)
+
+        class Gsm:
+            def readStoredSms(self, index, memory=None):
+                return bericht
+
+        m.modem = Gsm()
+        m.pending_report_check = (s, time.time(), [69])
+        m._check_pending_report()
+        self.assertEqual(gemeldet, ["angenommen"], "only accepted — not every part is known to be delivered")
+        self.assertTrue(m.sms_sender_queue.empty())

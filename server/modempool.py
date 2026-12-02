@@ -270,6 +270,14 @@ class ModemPool:
             if identifier is None:
                 identifier = self.router.get(sms.get_recipient())
 
+            # a modem with several send timeouts lately gets no new SMS while another healthy one is free
+            if identifier and self._is_unreliable(identifier):
+                alternative = self._reliable_alternative(identifier, sms.get_recipient())
+                if alternative:
+                    self.l.warning(f"Modem {identifier} had several send timeouts lately — SMS {sms.get_id()} goes "
+                                   f"via modem {alternative}.")
+                    identifier = alternative
+
             if identifier:
                 self.l.info(
                     f"Will deliver SMS {sms.get_id()} to {sms.get_recipient()} via modem {identifier}."
@@ -313,8 +321,10 @@ class ModemPool:
         ]
         if not candidates:
             return False
+        # reliable modems first (no recent send timeouts)
+        candidates.sort(key=lambda i: self._is_unreliable(i))
         preferred = self.router.get(sms.get_recipient())
-        target = preferred if preferred in candidates else candidates[0]
+        target = preferred if preferred in candidates and not self._is_unreliable(preferred) else candidates[0]
         sms.failed_attempts = 0
         sms.retry_delay = None
         self.l.warning(f"Failover: SMS {sms.get_id()} to {sms.get_recipient()} moves from modem {from_identifier} "
@@ -322,6 +332,21 @@ class ModemPool:
         self.modems[target].send_sms(sms)
         self.sent_sms[sms.get_id()] = target
         return True
+
+    def _is_unreliable(self, identifier: str) -> bool:
+        m = self.modems.get(identifier)
+        return bool(m) and hasattr(m, "is_unreliable") and m.is_unreliable()
+
+    def _reliable_alternative(self, identifier: str, recipient: str):
+        """Another modem that is OK and not unreliable; the router's choice first. None when there is none."""
+        candidates = [
+            i for i, m in self.modems.items()
+            if m and i != identifier and m.get_health_state()[0] == "OK" and not self._is_unreliable(i)
+        ]
+        if not candidates:
+            return None
+        preferred = self.router.get(recipient)
+        return preferred if preferred in candidates else candidates[0]
 
     def hand_over_from_unhealthy_modems(self) -> None:
         """SMS waiting at a modem that is not OK (no network, reinitializing) go to a healthy modem."""

@@ -315,6 +315,11 @@ PERMANENT_CMS_ERRORS = {1, 96, 304, 305}
 # while modem 00 was fine). The recipient then gets it from the other modem's number.
 FAILOVER_AFTER_ATTEMPTS = 3
 
+# A modem with this many send timeouts within UNZUVERLAESSIG_SECONDS gets no new SMS while another healthy modem is
+# free (02.12.2026: modem 01 timed out on nearly every SMS for hours but reported OK after each reinitialization).
+UNZUVERLAESSIG_TIMEOUTS = 2
+UNZUVERLAESSIG_SECONDS = 30 * 60
+
 # A status report notification in the data of a send timeout: the network accepted (and often delivered) the SMS, only
 # the modem's +CMGS answer never came (02.12.2026, modem 01: every attempt delivered, the SMS arrived up to 4 times).
 CDSI_SR_REGEX = re.compile(r'\+CDSI:\s*"SR",\s*(\d+)')
@@ -494,6 +499,8 @@ class Modem(threading.Thread):
         self.failover_callback = None
         # (sms, attempt start, status report indices) after a send timeout — checked after reinitialization
         self.pending_report_check = None
+        # times of send timeouts (UNZUVERLAESSIG_*): the pool avoids this modem for new SMS while they pile up
+        self.send_timeouts = []
         # network reference of an accepted SMS -> (sms_id, recipient, accepted at), to log delivery reports
         self.sent_by_reference = {}
         # delivery status for aidlink (zustellstatus.py): callback(sms_id, status, am, teile, teile_zugestellt, text)
@@ -1526,6 +1533,21 @@ class Modem(threading.Thread):
 
         return False
 
+    def _note_send_timeout(self) -> None:
+        now = time.time()
+        timeouts = [t for t in getattr(self, "send_timeouts", []) if now - t < UNZUVERLAESSIG_SECONDS]
+        timeouts.append(now)
+        self.send_timeouts = timeouts
+        if len(timeouts) == UNZUVERLAESSIG_TIMEOUTS:
+            self.l.warning(f"Modem {self.identifier}: {len(timeouts)} send timeouts within "
+                           f"{UNZUVERLAESSIG_SECONDS // 60} min — new SMS go to another modem while one is free.")
+
+    def is_unreliable(self) -> bool:
+        """Several send timeouts lately (UNZUVERLAESSIG_*): the pool prefers another modem for new SMS."""
+        now = time.time()
+        return sum(1 for t in getattr(self, "send_timeouts", []) if now - t < UNZUVERLAESSIG_SECONDS) >= \
+            UNZUVERLAESSIG_TIMEOUTS
+
     def _check_pending_report(self) -> None:
         """
         After a send timeout with status reports in its data: read them from the modem. When one belongs to the
@@ -1539,16 +1561,15 @@ class Modem(threading.Thread):
         _sms, started, indices = pending
         parts = part_count(_sms.get_recipient(), _sms.get_text())
         report = None
-        if parts == 1:  # the parts of a long SMS cannot be matched to one attempt this way
-            for index in indices:
-                try:
-                    candidate = self.modem.readStoredSms(index, memory="SR")
-                except Exception as e:
-                    self.l.warning(f"[{_sms.get_id()}] Status report {index} not readable: {e}")
-                    continue
-                if report_matches(candidate, _sms.get_recipient(), started):
-                    report = candidate
-                    break
+        for index in indices:
+            try:
+                candidate = self.modem.readStoredSms(index, memory="SR")
+            except Exception as e:
+                self.l.warning(f"[{_sms.get_id()}] Status report {index} not readable: {e}")
+                continue
+            if report_matches(candidate, _sms.get_recipient(), started):
+                report = candidate
+                break
         if report is None:
             self._after_timeout(_sms)
             return
@@ -1556,12 +1577,17 @@ class Modem(threading.Thread):
             f"[{_sms.get_id()}] SMS to {_sms.get_recipient()} went out despite the timeout: status report "
             f"(reference {report.reference}) found — not sent again."
         )
-        self._remember_reference(report.reference, _sms, 1)
-        if not self._ist_selbsttest(_sms):
-            self.zustellung[_sms.get_id()] = {"teile": 1, "zugestellt": set()}
-            self._melde_status(_sms.get_id(), "angenommen", teile=1, teile_zugestellt=0)
-            self._zustellung_auswerten(_sms.get_id(), 1, getattr(report, "deliveryStatus", None),
-                                       getattr(report, "timeFinalized", None))
+        if parts == 1:
+            self._remember_reference(report.reference, _sms, 1)
+            if not self._ist_selbsttest(_sms):
+                self.zustellung[_sms.get_id()] = {"teile": 1, "zugestellt": set()}
+                self._melde_status(_sms.get_id(), "angenommen", teile=1, teile_zugestellt=0)
+                self._zustellung_auswerten(_sms.get_id(), 1, getattr(report, "deliveryStatus", None),
+                                           getattr(report, "timeFinalized", None))
+        elif not self._ist_selbsttest(_sms):
+            # a long SMS: at least one part went out — sending all parts again would duplicate them; whether every
+            # part arrived is not known, so only „angenommen“
+            self._melde_status(_sms.get_id(), "angenommen", teile=parts, teile_zugestellt=0)
         self._zustellstand_speichern()
         if self.sms_disk_queue:
             self.sms_disk_queue.delete_outgoing_sms(_sms.get_id())
@@ -1956,6 +1982,7 @@ class Modem(threading.Thread):
                 self.close()
 
                 if _sms is not None:
+                    self._note_send_timeout()
                     indices = status_report_indices(e)
                     if indices and getattr(_sms, "send_started", None):
                         # check after reinitialization whether the network got it before sending it again
