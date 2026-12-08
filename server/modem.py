@@ -372,6 +372,14 @@ CONCAT_INCOMPLETE_SECONDS = 1800
 # whose notification is handled at the same moment
 RECEIVED_DEDUP_SECONDS = 3600
 
+# Parts of a concatenated SMS: the network may resend a part much later (08.12.2026, ref 7: part 2 again and part 3
+# for the first time after 78 minutes, delivered as a second message with a gap)
+RECEIVED_CONCAT_DEDUP_SECONDS = 86400
+
+# A concatenated SMS delivered incomplete is remembered this long: a late missing part completes it (one follow-up
+# SMS with the full text) instead of starting a new message
+INCOMPLETE_CONCAT_MEMORY_SECONDS = 86400
+
 # Notifications of a new stored SMS or status report; the library only handles the first one of a block
 SMS_INDICATION_PREFIXES = ('+CMTI', '+CDSI')
 
@@ -510,6 +518,8 @@ class Modem(threading.Thread):
         self.received_concat_buffer = {}  # key: (sender, concat_ref) -> dict of {num: SMS_object}
         self.processed_cmt_signatures = {}  # dict of (sender, text) -> timestamp for recently received CMT messages
         self.recent_received = {}  # signature of a received SMS or part -> when seen (RECEIVED_DEDUP_SECONDS)
+        # (sender, concat_ref) -> buffer entry of a concatenated SMS delivered incomplete, plus 'delivered_at'
+        self.delivered_incomplete_concat = {}
         self._receive_lock = threading.RLock()  # concat buffer and recent_received (notification threads, sweep)
 
         self.last_health_check = None
@@ -808,7 +818,9 @@ class Modem(threading.Thread):
         with self._receive_lock:
             self.recent_received = {
                 k: seen for k, seen in self.recent_received.items()
-                if (now - seen).total_seconds() < RECEIVED_DEDUP_SECONDS
+                if (now - seen).total_seconds() < (
+                    RECEIVED_DEDUP_SECONDS if k[1] is None else RECEIVED_CONCAT_DEDUP_SECONDS
+                )
             }
             if signature in self.recent_received:
                 return True
@@ -841,6 +853,14 @@ class Modem(threading.Thread):
                     entry = None
 
             if entry is None:
+                late = self._late_part_of_incomplete(key, _sms, now)
+                if late == 'delivered':
+                    return None
+                if late is not None:
+                    # the missing part of a message delivered incomplete: wait for the rest as one message again
+                    entry = self.received_concat_buffer[key] = late
+
+            if entry is None:
                 entry = self.received_concat_buffer[key] = {
                     'parts': {},
                     'total_parts': total_parts,
@@ -853,6 +873,8 @@ class Modem(threading.Thread):
 
             # Store/overwrite the part (handles duplicate delivery gracefully)
             entry['parts'][num] = _sms
+            if 'on_disk' in entry:
+                entry['on_disk'].add(num)
             if self.sms_disk_queue:
                 self.sms_disk_queue.save_buffered_part(_sms)
 
@@ -863,18 +885,62 @@ class Modem(threading.Thread):
             self.l.info(f"All {entry['total_parts']} parts of concatenated SMS with ref {ref} from {sender} received. Reassembling...")
             return self._take_concat(key)
 
+    def _late_part_of_incomplete(self, key, _sms: sms.SMS, now: datetime.datetime):
+        """
+        Check a part against the concatenated SMS delivered incomplete with the same sender and reference.
+        @return: 'delivered' when the part was delivered with it already, a new buffer entry (with the parts delivered
+            before) when it is one of the missing parts, None when it belongs to another message.
+        """
+        self.delivered_incomplete_concat = {
+            k: e for k, e in self.delivered_incomplete_concat.items()
+            if (now - e['delivered_at']).total_seconds() < INCOMPLETE_CONCAT_MEMORY_SECONDS
+        }
+        done = self.delivered_incomplete_concat.get(key)
+        if done is None or done['total_parts'] != _sms.get_concat_parts():
+            return None
+        num = _sms.get_concat_num()
+        if num in done['parts']:
+            if done['parts'][num].get_text() == _sms.get_text():
+                self.l.info(f"Ignoring part {num}/{done['total_parts']} of ref {key[1]} from {key[0]}: delivered before with the incomplete message.")
+                return 'delivered'
+            # same number, other text: the reference is reused by a new message
+            del self.delivered_incomplete_concat[key]
+            return None
+        self.l.info(f"Missing part {num}/{done['total_parts']} of ref {key[1]} from {key[0]} arrived late — completing the message delivered incomplete.")
+        del self.delivered_incomplete_concat[key]
+        return {
+            'parts': dict(done['parts']),
+            'on_disk': set(),
+            'total_parts': done['total_parts'],
+            'first_seen': now,
+            'recipient': done['recipient'],
+            'receiving_modem': done['receiving_modem'],
+            'flash': done['flash'],
+            'timestamp': done['timestamp'],
+            'completes': done['delivered_at'],
+        }
+
     def _take_concat(self, key) -> sms.SMS:
         """
         Remove a concatenated SMS from the buffer (memory and disk) and build one SMS of its parts.
         """
         entry = self.received_concat_buffer.pop(key)
         if self.sms_disk_queue:
-            for part_sms in entry['parts'].values():
-                self.sms_disk_queue.delete_buffered_part(part_sms.get_id())
+            for num, part_sms in entry['parts'].items():
+                # parts delivered before with the incomplete message are no longer on disk
+                if 'on_disk' not in entry or num in entry['on_disk']:
+                    self.sms_disk_queue.delete_buffered_part(part_sms.get_id())
+        text = concat_text(entry['parts'], entry['total_parts'])
+        if entry.get('completes'):
+            at = entry['completes'].astimezone().strftime('%H:%M')
+            if len(entry['parts']) == entry['total_parts']:
+                text = f"(vollständig, ergänzt die unvollständige SMS von {at}) {text}"
+            else:
+                text = f"(ergänzt die unvollständige SMS von {at}) {text}"
         return sms.SMS(
             sms_id=None,
             recipient=entry['recipient'],
-            text=concat_text(entry['parts'], entry['total_parts']),
+            text=text,
             timestamp=entry['timestamp'],
             sender=key[0],
             receiving_modem=entry['receiving_modem'],
@@ -888,7 +954,14 @@ class Modem(threading.Thread):
         entry = self.received_concat_buffer[key]
         missing = [i for i in range(1, entry['total_parts'] + 1) if i not in entry['parts']]
         self.l.warning(f"Concatenated SMS with ref {key[1]} from {key[0]} incomplete (missing part(s) {missing} of {entry['total_parts']}) — delivering the parts received.")
-        self._deliver_received_sms(self._take_concat(key))
+        delivered = self._take_concat(key)
+        # a missing part arriving later completes it (see _late_part_of_incomplete)
+        self.delivered_incomplete_concat[key] = {
+            **entry,
+            'parts': dict(entry['parts']),
+            'delivered_at': helper.ensure_aware(datetime.datetime.now()),
+        }
+        self._deliver_received_sms(delivered)
 
     def deliver_overdue_concat_sms(self) -> int:
         """

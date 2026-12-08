@@ -63,6 +63,7 @@ def receiving_modem(gsm=None):
     m.received_concat_buffer = {}
     m.processed_cmt_signatures = {}
     m.recent_received = {}
+    m.delivered_incomplete_concat = {}
     m._receive_lock = threading.RLock()
     m.stats_received_sms = 0
     m.last_received = None
@@ -126,6 +127,94 @@ class TestConcat(unittest.TestCase):
         m._handle_incoming_sms(part(1, 2, "Teil eins "))
         m._handle_incoming_sms(part(2, 2, "Teil zwei"))
         self.assertEqual([s.get_text() for s in received(m)], ["Teil eins Teil zwei"])
+
+
+class TestLatePartsOfIncompleteSms(unittest.TestCase):
+    """08.12.2026, ref 7 from a Mitarbeiter: parts 1 and 2 arrived, part 3 was missing; the message went on
+    incomplete. 78 minutes later the network resent part 2 and sent part 3 — before, they became a second message
+    "[Teil 1 von 3 fehlt] ..." with a gap."""
+
+    def deliver_overdue(self, m, ref=7):
+        m.received_concat_buffer[(SENDER, ref)]['first_seen'] -= datetime.timedelta(seconds=modem.CONCAT_INCOMPLETE_SECONDS)
+        self.assertEqual(m.deliver_overdue_concat_sms(), 1)
+
+    def test_late_parts_complete_the_message_delivered_incomplete(self):
+        m = receiving_modem()
+        m._handle_incoming_sms(part(1, 3, "Hallo, morgen ", ref=7))
+        m._handle_incoming_sms(part(2, 3, "Bitte bei Frau ", ref=7))
+        self.deliver_overdue(m)
+        [incomplete] = received(m)
+        self.assertEqual(incomplete.get_text(), "Hallo, morgen Bitte bei Frau  [Teil 3 von 3 fehlt]")
+
+        # part 2 again after the dedup window of single SMS, then part 3
+        m.recent_received = {}
+        m._handle_incoming_sms(part(2, 3, "Bitte bei Frau ", ref=7))
+        self.assertEqual(received(m), [])
+        self.assertEqual(m.received_concat_buffer, {})
+        m._handle_incoming_sms(part(3, 3, "klingeln. Grüße", ref=7))
+        [complete] = received(m)
+        self.assertRegex(
+            complete.get_text(),
+            r"^\(vollständig, ergänzt die unvollständige SMS von \d\d:\d\d\) Hallo, morgen Bitte bei Frau klingeln\. Grüße$",
+        )
+        self.assertEqual(m.received_concat_buffer, {})
+        self.assertEqual(m.delivered_incomplete_concat, {})
+
+        # part 3 again: handled before
+        m._handle_incoming_sms(part(3, 3, "klingeln. Grüße", ref=7))
+        self.assertEqual(received(m), [])
+
+    def test_only_the_late_part_is_deleted_from_disk(self):
+        m = receiving_modem()
+        first = part(1, 2, "Hallo ", ref=7)
+        m._handle_incoming_sms(first)
+        self.deliver_overdue(m)
+        received(m)
+        deleted_before = list(m.sms_disk_queue.deleted)
+        late = part(2, 2, "Welt", ref=7)
+        m._handle_incoming_sms(late)
+        self.assertEqual(m.sms_disk_queue.deleted, deleted_before + [late.get_id()])
+
+    def test_one_of_two_missing_parts_waits_and_goes_on_incomplete_again(self):
+        m = receiving_modem()
+        m._handle_incoming_sms(part(1, 3, "eins ", ref=7))
+        self.deliver_overdue(m)
+        received(m)
+        m._handle_incoming_sms(part(2, 3, "zwei ", ref=7))
+        self.assertEqual(received(m), [])
+        self.deliver_overdue(m)
+        [again] = received(m)
+        self.assertRegex(again.get_text(), r"^\(ergänzt die unvollständige SMS von \d\d:\d\d\) eins zwei  \[Teil 3 von 3 fehlt\]$")
+        m._handle_incoming_sms(part(3, 3, "drei", ref=7))
+        [complete] = received(m)
+        self.assertTrue(complete.get_text().endswith(") eins zwei drei"))
+
+    def test_reused_reference_with_other_text_is_a_new_message(self):
+        m = receiving_modem()
+        m._handle_incoming_sms(part(1, 2, "alt ", ref=7))
+        self.deliver_overdue(m)
+        received(m)
+        m._handle_incoming_sms(part(1, 2, "neu ", ref=7))
+        m._handle_incoming_sms(part(2, 2, "Ende", ref=7))
+        self.assertEqual([s.get_text() for s in received(m)], ["neu Ende"])
+
+    def test_memory_ends_after_a_day(self):
+        m = receiving_modem()
+        m._handle_incoming_sms(part(1, 2, "Hallo ", ref=7))
+        self.deliver_overdue(m)
+        received(m)
+        m.delivered_incomplete_concat[(SENDER, 7)]['delivered_at'] -= datetime.timedelta(
+            seconds=modem.INCOMPLETE_CONCAT_MEMORY_SECONDS)
+        m._handle_incoming_sms(part(2, 2, "Welt", ref=7))
+        self.assertEqual(received(m), [])
+        self.assertIn((SENDER, 7), m.received_concat_buffer)
+
+    def test_resent_part_is_ignored_within_a_day(self):
+        m = receiving_modem()
+        m._handle_incoming_sms(part(1, 2, "Hallo ", ref=8))
+        seen = next(iter(m.recent_received))
+        m.recent_received[seen] -= datetime.timedelta(seconds=modem.RECEIVED_DEDUP_SECONDS + 60)
+        self.assertTrue(m._seen_before(part(1, 2, "Hallo ", ref=8)))
 
 
 class TestStoredSms(unittest.TestCase):
